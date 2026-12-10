@@ -2,7 +2,7 @@
 	"info": {
 		"id": "zh.mycomic",
 		"name": "MYCOMIC",
-		"version": 3,
+		"version": 4,
 		"url": "https://mycomic.com",
 		"contentRating": 1,
 		"languages": ["zh"],

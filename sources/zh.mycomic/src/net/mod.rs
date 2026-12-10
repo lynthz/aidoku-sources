@@ -2,11 +2,27 @@ use crate::BASE_URL;
 use aidoku::{
 	FilterValue, Result,
 	alloc::{String, string::ToString as _},
+	error,
 	helpers::uri::encode_uri,
-	imports::net::Request,
+	imports::{
+		html::{Document, Html},
+		net::Request,
+	},
 	prelude::*,
 };
 use core::fmt::{Display, Formatter, Result as FmtResult};
+
+fn is_antibot_html(html: &str) -> bool {
+	html.contains("<title>Just a moment...</title>")
+		|| html.contains("Attention Required! | Cloudflare")
+		|| html.contains("window._cf_chl_opt")
+		|| html.contains("__cf_chl_")
+		|| html.contains("/cdn-cgi/challenge-platform/")
+		|| html.contains("id=\"cf-error-details\"")
+		|| html.contains("cf-turnstile")
+		|| html.contains("Enable JavaScript and cookies to continue")
+		|| html.contains("Sorry, you have been blocked")
+}
 
 const GENRE_OPTIONS: &[&str] = &[
 	"所有", "魔幻", "魔法", "熱血", "冒險", "懸疑", "偵探", "愛情", "戀愛", "校園", "搞笑", "四格",
@@ -79,9 +95,6 @@ pub enum Url {
 	Manga {
 		id: String,
 	},
-	ChapterList {
-		id: String,
-	},
 	Chapter {
 		chapter_id: String,
 	},
@@ -98,6 +111,70 @@ impl Url {
 		}
 
 		Ok(request)
+	}
+
+	pub fn allows_empty_results(&self) -> bool {
+		match self {
+			Self::Search { .. } | Self::Author { .. } => true,
+			Self::Filter {
+				tag,
+				country,
+				audience,
+				year,
+				end,
+				sort,
+				page,
+			} => {
+				*page > 1
+					|| !tag.is_empty()
+					|| !country.is_empty()
+					|| !audience.is_empty()
+					|| !year.is_empty()
+					|| !end.is_empty()
+					|| !sort.is_empty()
+			}
+			Self::Manga { .. } | Self::Chapter { .. } => false,
+		}
+	}
+
+	pub fn html(&self) -> Result<Document> {
+		let response = self.request()?.send()?;
+		if response
+			.get_header("cf-mitigated")
+			.is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
+		{
+			bail!("Blocked by anti-bot protection, please try again later");
+		}
+
+		let status = response.status_code();
+		let body = response.get_string();
+		if let Ok(ref text) = body
+			&& is_antibot_html(text)
+		{
+			bail!("Blocked by anti-bot protection, please try again later");
+		}
+
+		if status == 429 {
+			if let Some(retry_after) = response.get_header("Retry-After") {
+				bail!(
+					"Rate limited (HTTP 429). Please wait {} seconds before trying again",
+					retry_after
+				);
+			}
+			bail!("Rate limited (HTTP 429), please try again later");
+		}
+
+		if status == 403 {
+			bail!("Blocked by anti-bot protection (HTTP 403), please try again later");
+		}
+
+		if !(200..300).contains(&status) {
+			bail!("HTTP error: {}", status);
+		}
+
+		let html = body?;
+		let base_url = response.get_url().unwrap_or_else(|| self.to_string());
+		Html::parse_with_url(html, base_url).map_err(|_| error!("Failed to parse HTML"))
 	}
 
 	pub fn from_query_or_filters(
@@ -125,13 +202,13 @@ impl Url {
 					"author" => {
 						// Author search: /comics?filter[author]=encoded_value
 						return Ok(Self::Author {
-							author: encode_uri(value.clone()),
+							author: encode_uri(value),
 						});
 					}
 					_ => {
 						// Title search
 						return Ok(Self::Search {
-							query: encode_uri(value.clone()),
+							query: encode_uri(value),
 							page,
 						});
 					}
@@ -181,16 +258,14 @@ impl Url {
 		})
 	}
 
-	pub fn manga(id: String) -> Self {
-		Self::Manga { id }
+	pub fn manga(id: impl Into<String>) -> Self {
+		Self::Manga { id: id.into() }
 	}
 
-	pub fn chapter_list(id: String) -> Self {
-		Self::ChapterList { id }
-	}
-
-	pub fn chapter(chapter_id: String) -> Self {
-		Self::Chapter { chapter_id }
+	pub fn chapter(chapter_id: impl Into<String>) -> Self {
+		Self::Chapter {
+			chapter_id: chapter_id.into(),
+		}
 	}
 }
 
@@ -219,9 +294,6 @@ impl Display for Url {
 				write!(f, "{}/comics?filter[author]={}", BASE_URL, author)
 			}
 			Url::Manga { id } => {
-				write!(f, "{}/comics/{}", BASE_URL, id)
-			}
-			Url::ChapterList { id } => {
 				write!(f, "{}/comics/{}", BASE_URL, id)
 			}
 			Url::Chapter { chapter_id } => {

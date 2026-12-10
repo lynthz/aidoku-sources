@@ -29,8 +29,8 @@ impl Source for Mycomic {
 		filters: Vec<aidoku::FilterValue>,
 	) -> Result<MangaPageResult> {
 		let url = Url::from_query_or_filters(query.as_deref(), page, &filters)?;
-		let html = url.request()?.html()?;
-		html.manga_page_result()
+		let html = url.html()?;
+		html.manga_page_result(url.allows_empty_results())
 	}
 
 	fn get_manga_update(
@@ -39,21 +39,21 @@ impl Source for Mycomic {
 		needs_details: bool,
 		needs_chapters: bool,
 	) -> Result<Manga> {
-		if needs_details {
-			let manga_page = Url::manga(manga.key.clone()).request()?.html()?;
-			manga_page.update_details(&mut manga)?;
-		}
-
-		if needs_chapters {
-			let chapter_list_page = Url::chapter_list(manga.key.clone()).request()?.html()?;
-			manga.chapters = Some(chapter_list_page.chapters(&manga.key)?);
+		if needs_details || needs_chapters {
+			let page = Url::manga(&manga.key).html()?;
+			if needs_details {
+				page.update_details(&mut manga)?;
+			}
+			if needs_chapters {
+				manga.chapters = Some(page.chapters(&manga.key)?);
+			}
 		}
 
 		Ok(manga)
 	}
 
 	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
-		Url::chapter(chapter.key).request()?.html()?.pages()
+		Url::chapter(chapter.key).html()?.pages()
 	}
 }
 
