@@ -46,6 +46,21 @@
 		]
 	},
 	{
+		"type": "select",
+		"id": "type",
+		"title": "Type",
+		"options": [
+			"All",
+			"Originals",
+			"Canvas"
+		],
+		"ids": [
+			"all",
+			"originals",
+			"canvas"
+		]
+	},
+	{
 		"type": "sort",
 		"id": "sort",
 		"canAscend": false,

@@ -4,7 +4,7 @@ use aidoku::{
 	alloc::{String, Vec, format, vec},
 	bail,
 	helpers::uri::encode_uri_component,
-	imports::{net::Request, std::send_partial_result},
+	imports::{html::Document, net::Request, std::send_partial_result},
 };
 use hashbrown::HashSet;
 use serde::Deserialize;
@@ -35,7 +35,17 @@ struct ApiEpisode {
 	thumbnail: Option<String>,
 }
 
-/// Parses search query or falls back to the default genres listing.
+/// Maps Originals genre IDs from `filters.json` to Canvas `genreTab` query values.
+fn genre_to_canvas_tab(genre: Option<&str>) -> String {
+	match genre {
+		None => String::from("ALL"),
+		Some("mystery") => String::from("CRIME_MYSTERY"),
+		Some("graphic_novel") => String::from("ALL"),
+		Some(g) => g.to_ascii_uppercase(),
+	}
+}
+
+/// Parses search query or falls back to the genres/canvas listings based on filters and settings.
 pub fn parse_search_manga_list(
 	query: Option<String>,
 	page: i32,
@@ -43,27 +53,17 @@ pub fn parse_search_manga_list(
 ) -> Result<MangaPageResult> {
 	let base_url = get_base_url(false);
 
-	if let Some(ref q) = query {
-		let trimmed = q.trim();
-		if !trimmed.is_empty() {
-			let encoded = encode_uri_component(trimmed);
-			let search_path = if get_canvas_series() {
-				"search"
-			} else {
-				"search/originals"
-			};
-			let url = format!("{base_url}/{search_path}?keyword={encoded}&page={page}");
-			return parse_search_results(&url);
-		}
-	}
-
 	let mut genre: Option<String> = None;
+	let mut series_type = String::from("all");
 	let mut sort = "MANA";
 
 	for filter in filters {
 		match filter {
 			FilterValue::Select { id, value } if id == "genre" && !value.is_empty() => {
 				genre = Some(value);
+			}
+			FilterValue::Select { id, value } if id == "type" && !value.is_empty() => {
+				series_type = value;
 			}
 			FilterValue::Sort { index, .. } => {
 				sort = match index {
@@ -76,22 +76,87 @@ pub fn parse_search_manga_list(
 		}
 	}
 
-	let url = if let Some(ref g) = genre {
+	let canvas_enabled = get_canvas_series();
+	if series_type == "canvas" && !canvas_enabled {
+		return Ok(MangaPageResult::default());
+	}
+
+	let include_originals = series_type != "canvas";
+	let include_canvas = canvas_enabled && series_type != "originals";
+
+	if let Some(ref q) = query {
+		let trimmed = q.trim();
+		if !trimmed.is_empty() {
+			let encoded = encode_uri_component(trimmed);
+			return match (include_originals, include_canvas) {
+				(true, false) => parse_search_results(
+					&format!("{base_url}/search/originals?keyword={encoded}&page={page}"),
+					page,
+				),
+				(false, true) => parse_search_results(
+					&format!("{base_url}/search/canvas?keyword={encoded}&page={page}"),
+					page,
+				),
+				(true, true) => {
+					let mut orig = parse_search_results(
+						&format!("{base_url}/search/originals?keyword={encoded}&page={page}"),
+						page,
+					)?;
+					let canvas = parse_search_results(
+						&format!("{base_url}/search/canvas?keyword={encoded}&page={page}"),
+						page,
+					)?;
+					orig.entries.extend(canvas.entries);
+					orig.has_next_page |= canvas.has_next_page;
+					Ok(orig)
+				}
+				(false, false) => Ok(MangaPageResult::default()),
+			};
+		}
+	}
+
+	let orig_url = if let Some(ref g) = genre {
 		format!("{base_url}/genres/{g}?sortOrder={sort}")
 	} else {
 		format!("{base_url}/genres?sortOrder={sort}")
 	};
+	let canvas_genre = genre_to_canvas_tab(genre.as_deref());
+	let canvas_url = format!("{base_url}/canvas/list?genreTab={canvas_genre}&sortOrder={sort}");
 
-	parse_manga_list(&url)
+	match (include_originals, include_canvas) {
+		(true, false) => {
+			if page > 1 {
+				Ok(MangaPageResult::default())
+			} else {
+				parse_manga_list(&orig_url)
+			}
+		}
+		(false, true) => parse_canvas_list(&canvas_url, page),
+		(true, true) => {
+			if page > 1 {
+				return parse_canvas_list(&canvas_url, page);
+			}
+			let mut orig = parse_manga_list(&orig_url)?;
+			let canvas = parse_canvas_list(&canvas_url, page)?;
+			orig.entries.extend(canvas.entries);
+			orig.has_next_page = canvas.has_next_page;
+			Ok(orig)
+		}
+		(false, false) => Ok(MangaPageResult::default()),
+	}
 }
 
-/// Parses manga cards from search results with pagination.
-fn parse_search_results(url: &str) -> Result<MangaPageResult> {
-	let html = request(url, false)?.html()?;
+/// Extracts deduplicated manga cards from a list container in desktop HTML.
+fn extract_manga_cards(
+	html: &Document,
+	list_selector: &str,
+	title_selector: &str,
+	strip_thumb_query: bool,
+) -> Vec<Manga> {
 	let mut entries = Vec::new();
 	let mut seen = HashSet::new();
 
-	if let Some(items) = html.select("#content > div.webtoon_list_wrap ul > li > a") {
+	if let Some(items) = html.select(list_selector) {
 		for node in items {
 			let href = node.attr("href").unwrap_or_default();
 			let Some(id) = get_manga_id(&href) else {
@@ -100,9 +165,18 @@ fn parse_search_results(url: &str) -> Result<MangaPageResult> {
 			if !seen.insert(id.clone()) {
 				continue;
 			}
-			let cover = node.select_first("img").and_then(|img| img.attr("src"));
+			let cover = node
+				.select_first("img")
+				.and_then(|img| img.attr("src"))
+				.map(|src| {
+					if strip_thumb_query {
+						src.replace("?type=f164_164", "")
+					} else {
+						src
+					}
+				});
 			let title = node
-				.select_first(".title")
+				.select_first(title_selector)
 				.and_then(|t| t.text())
 				.unwrap_or_default();
 			let full_url = if href.starts_with("http") {
@@ -123,7 +197,25 @@ fn parse_search_results(url: &str) -> Result<MangaPageResult> {
 		}
 	}
 
-	let has_next_page = !entries.is_empty() && entries.len() >= 12;
+	entries
+}
+
+/// Parses manga cards from paginated `/search/originals` or `/search/canvas` results.
+fn parse_search_results(url: &str, page: i32) -> Result<MangaPageResult> {
+	let html = request(url, false)?.html()?;
+	let entries = extract_manga_cards(
+		&html,
+		"#content > div.webtoon_list_wrap ul > li > a",
+		".title",
+		false,
+	);
+	let next_page = format!(".list_pagination a[href*=\"page={}\"]", page + 1);
+	let has_next_page = !entries.is_empty()
+		&& (html.select_first(&next_page).is_some()
+			|| html
+				.select_first(".list_pagination button.next:not([disabled])")
+				.is_some());
+
 	Ok(MangaPageResult {
 		entries,
 		has_next_page,
@@ -160,43 +252,15 @@ pub fn parse_manga_listing(listing: Listing, page: i32) -> Result<MangaPageResul
 	}
 }
 
-/// Parses manga cards from originals list or search results.
+/// Parses manga cards from originals list.
 pub fn parse_manga_list(url: &str) -> Result<MangaPageResult> {
 	let html = request(url, false)?.html()?;
-	let mut entries = Vec::new();
-	let mut seen = HashSet::new();
-
-	if let Some(items) = html.select("#content > div.webtoon_list_wrap ul > li > a") {
-		for node in items {
-			let href = node.attr("href").unwrap_or_default();
-			let Some(id) = get_manga_id(&href) else {
-				continue;
-			};
-			if !seen.insert(id.clone()) {
-				continue;
-			}
-			let cover = node.select_first("img").and_then(|img| img.attr("src"));
-			let title = node
-				.select_first(".title")
-				.and_then(|t| t.text())
-				.unwrap_or_default();
-			let full_url = if href.starts_with("http") {
-				href
-			} else {
-				format!("{BASE_URL_DESKTOP}{href}")
-			};
-
-			entries.push(Manga {
-				key: id,
-				title,
-				cover,
-				url: Some(full_url),
-				viewer: Viewer::Webtoon,
-				content_rating: ContentRating::Safe,
-				..Default::default()
-			});
-		}
-	}
+	let entries = extract_manga_cards(
+		&html,
+		"#content > div.webtoon_list_wrap ul > li > a",
+		".title",
+		false,
+	);
 
 	Ok(MangaPageResult {
 		entries,
@@ -212,45 +276,12 @@ pub fn parse_canvas_list(url: &str, page: i32) -> Result<MangaPageResult> {
 
 	let paged_url = format!("{url}&page={page}");
 	let html = request(&paged_url, false)?.html()?;
-	let mut entries = Vec::new();
-	let mut seen = HashSet::new();
-
-	if let Some(items) = html.select("#content div.challenge_lst > ul > li > a") {
-		for node in items {
-			let href = node.attr("href").unwrap_or_default();
-			let Some(id) = get_manga_id(&href) else {
-				continue;
-			};
-			if !seen.insert(id.clone()) {
-				continue;
-			}
-			let cover = node
-				.select_first("img")
-				.and_then(|img| img.attr("src"))
-				.unwrap_or_default()
-				.replace("?type=f164_164", "");
-
-			let title = node
-				.select_first(".subj")
-				.and_then(|t| t.text())
-				.unwrap_or_default();
-			let full_url = if href.starts_with("http") {
-				href
-			} else {
-				format!("{BASE_URL_DESKTOP}{href}")
-			};
-
-			entries.push(Manga {
-				key: id,
-				title,
-				cover: Some(cover),
-				url: Some(full_url),
-				viewer: Viewer::Webtoon,
-				content_rating: ContentRating::Safe,
-				..Default::default()
-			});
-		}
-	}
+	let entries = extract_manga_cards(
+		&html,
+		"#content div.challenge_lst > ul > li > a",
+		".subj",
+		true,
+	);
 
 	let next_page_param = format!("page={}", page + 1);
 	let has_next_page = !entries.is_empty()
