@@ -3,8 +3,13 @@ use aidoku::{
 	Chapter, ContentRating, FilterItem, FilterValue, HomeComponent, HomeComponentValue, HomeLayout,
 	Link, Listing, ListingKind, Manga, MangaPageResult, MangaStatus, MangaWithChapter, Result,
 	Source, Viewer,
-	alloc::{String, Vec, vec},
-	imports::net::{Request, RequestError, Response},
+	alloc::{String, Vec, string::ToString, vec},
+	helpers::{string::StripPrefixOrSelf, uri::QueryParameters},
+	imports::{
+		html::{Document, Element},
+		net::Request,
+		std::current_date,
+	},
 	prelude::*,
 };
 use madara::{
@@ -12,7 +17,7 @@ use madara::{
 	helpers::{self, ElementImageAttr},
 };
 
-const BASE_URL: &str = "https://aquareader.org";
+const BASE_URL: &str = "https://aquamanga.io";
 
 const BROWSE_GENRES: &[(&str, &str)] = &[
 	("Action", "action"),
@@ -43,31 +48,76 @@ impl Impl for AquaManga {
 		madara::Params {
 			base_url: BASE_URL.into(),
 			use_load_more_request: LoadMoreStrategy::Never,
+			use_new_chapter_endpoint: true,
 			default_viewer: Viewer::Webtoon,
+			details_title_selector: "h1.aqua-sp-title, h1.aqua-series-info__title".into(),
+			details_cover_selector: ".aqua-sp-cover img".into(),
+			details_author_selector: ".aqua-sp-fact a[href*='/manga-author/']".into(),
+			details_artist_selector: ".aqua-sp-fact a[href*='/manga-artist/']".into(),
+			details_description_selector: ".aqua-series-synopsis".into(),
+			details_tag_selector: ".aqua-series-genres a".into(),
+			details_status_selector: ".aqua-sp-status".into(),
+			details_type_selector: ".aqua-sp-tag".into(),
+			chapter_selector: "#aqua-ch-list a.aqua-ch-item".into(),
 			..Default::default()
 		}
 	}
 
 	fn get_manga_status(&self, str: &str) -> MangaStatus {
-		match str.to_ascii_lowercase().as_str() {
-			"ongoing" | "serialization" => MangaStatus::Ongoing,
-			"completed" => MangaStatus::Completed,
-			"cancelled" | "dropped" => MangaStatus::Cancelled,
+		match str.trim().to_ascii_lowercase().as_str() {
+			"ongoing" | "on-going" | "serialization" => MangaStatus::Ongoing,
+			"completed" | "end" => MangaStatus::Completed,
+			"on hold" | "hiatus" => MangaStatus::Hiatus,
+			"cancelled" | "canceled" | "dropped" => MangaStatus::Cancelled,
 			_ => MangaStatus::Unknown,
 		}
 	}
 
-	fn get_manga_content_rating(
-		&self,
-		_html: &aidoku::imports::html::Document,
-		manga: &Manga,
-	) -> ContentRating {
-		if let Some(ref tags) = manga.tags
-			&& tags.iter().any(|t| t.eq_ignore_ascii_case("ecchi"))
-		{
-			return ContentRating::Suggestive;
+	fn get_manga_content_rating(&self, _html: &Document, manga: &Manga) -> ContentRating {
+		if let Some(ref tags) = manga.tags {
+			let mut suggestive = false;
+			for tag in tags {
+				match tag.to_ascii_lowercase().as_str() {
+					"adult" | "mature" | "pornographic" | "r-18" | "erotica"
+					| "sexual violence" => {
+						return ContentRating::NSFW;
+					}
+					"ecchi" | "suggestive" => suggestive = true,
+					_ => {}
+				}
+			}
+			if suggestive {
+				return ContentRating::Suggestive;
+			}
 		}
 		ContentRating::Safe
+	}
+
+	fn parse_chapter_element(&self, params: &madara::Params, element: Element) -> Option<Chapter> {
+		let url = element.attr("abs:href")?;
+		let key: String = url.strip_prefix_or_self(&params.base_url).into();
+		let title_text = element
+			.select_first(".aqua-ch-item__name")
+			.and_then(|e| e.text())?;
+		let chapter_number = element
+			.attr("data-num")
+			.and_then(|n| n.parse::<f32>().ok())
+			.or_else(|| helpers::find_first_f32(&title_text));
+		let date_uploaded = element
+			.select_first(".aqua-ch-item__time")
+			.and_then(|e| e.text())
+			.map(|s| helpers::parse_chapter_date(params, s.trim()))
+			.filter(|&ts| ts > 0);
+
+		Some(Chapter {
+			key,
+			title: helpers::chapter_title(title_text, chapter_number),
+			chapter_number,
+			date_uploaded,
+			locked: helpers::chapter_locked(params, &element),
+			url: Some(url),
+			..Default::default()
+		})
 	}
 
 	fn get_manga_list(
@@ -76,181 +126,184 @@ impl Impl for AquaManga {
 		listing: Listing,
 		page: i32,
 	) -> Result<MangaPageResult> {
-		let url = match listing.name.as_str() {
-			"Latest Updates" => {
-				if page <= 1 {
-					format!("{}/", BASE_URL)
-				} else {
-					format!("{}/page/{}/", BASE_URL, page)
-				}
-			}
-			"Popular" => {
-				if page <= 1 {
-					format!("{}/manga/?m_orderby=views", BASE_URL)
-				} else {
-					format!("{}/manga/page/{}/?m_orderby=views", BASE_URL, page)
-				}
-			}
-			"New Releases" => {
-				if page <= 1 {
-					format!("{}/manga/?m_orderby=new-manga", BASE_URL)
-				} else {
-					format!("{}/manga/page/{}/?m_orderby=new-manga", BASE_URL, page)
-				}
-			}
-			"Trending" => {
-				if page <= 1 {
-					format!("{}/manga/?m_orderby=trending", BASE_URL)
-				} else {
-					format!("{}/manga/page/{}/?m_orderby=trending", BASE_URL, page)
-				}
-			}
-			"Latest Completed" => {
-				if page <= 1 {
-					format!(
-						"{}/page/1/?s&post_type=wp-manga&status[]=end&m_orderby=modified",
-						BASE_URL
-					)
-				} else {
-					format!(
-						"{}/page/{}/?s&post_type=wp-manga&status[]=end&m_orderby=modified",
-						BASE_URL, page
-					)
-				}
-			}
-			_ => format!("{}/", BASE_URL),
+		let query = match listing.name.as_str() {
+			"Latest Updates" => Some("m_orderby=latest"),
+			"Popular" => Some("m_orderby=popular"),
+			"Most Views" => Some("m_orderby=views"),
+			"New Series" => Some("m_orderby=new-manga"),
+			"Completed" => Some("manga_status=end&m_orderby=latest"),
+			_ => None,
 		};
+		let url = build_archive_url(page, query);
+		parse_manga_list(&url)
+	}
+
+	fn get_search_manga_list(
+		&self,
+		_params: &madara::Params,
+		query: Option<String>,
+		page: i32,
+		filters: Vec<FilterValue>,
+	) -> Result<MangaPageResult> {
+		let mut qs = QueryParameters::new();
+
+		if let Some(q) = query
+			&& !q.is_empty()
+		{
+			qs.push("search", Some(&q));
+		}
+
+		for filter in filters {
+			match filter {
+				FilterValue::Sort { id, index, .. } if id == "m_orderby" => {
+					let order = match index {
+						1 => Some("latest"),
+						2 => Some("popular"),
+						3 => Some("views"),
+						4 => Some("new-manga"),
+						5 => Some("alphabet"),
+						_ => None,
+					};
+					if let Some(order) = order {
+						qs.push("m_orderby", Some(order));
+					}
+				}
+				FilterValue::Select { id, value } if id == "manga_status" => {
+					let status = match value.as_str() {
+						"on-going" | "Ongoing" => Some("on-going"),
+						"end" | "Completed" => Some("end"),
+						_ => None,
+					};
+					if let Some(status) = status {
+						qs.push("manga_status", Some(status));
+					}
+				}
+				FilterValue::MultiSelect { id, included, .. } if id == "genre[]" => {
+					for genre in &included {
+						qs.push("genre[]", Some(genre));
+					}
+				}
+				_ => {}
+			}
+		}
+
+		let qs_str = qs.to_string();
+		let url = build_archive_url(page, (!qs_str.is_empty()).then_some(qs_str.as_str()));
 		parse_manga_list(&url)
 	}
 
 	fn get_home(&self, params: &madara::Params) -> Result<HomeLayout> {
-		let make_listing = |id: &str, name: &str| Listing {
-			id: String::from(id),
+		let make_listing = |name: &str| Listing {
+			id: String::from(name),
 			name: String::from(name),
 			kind: ListingKind::Default,
 		};
 
-		let manga_to_links =
-			|entries: Vec<Manga>| -> Vec<Link> { entries.into_iter().map(Into::into).collect() };
-
-		let responses: [core::result::Result<Response, RequestError>; 5] = Request::send_all([
-			Request::get(format!("{}/manga/?m_orderby=views", BASE_URL))?,
-			Request::get(format!("{}/manga/?m_orderby=new-manga", BASE_URL))?,
-			Request::get(format!("{}/", BASE_URL))?,
-			Request::get(format!("{}/manga/?m_orderby=trending", BASE_URL))?,
-			Request::get(format!(
-				"{}/page/1/?s&post_type=wp-manga&status[]=end&m_orderby=modified",
-				BASE_URL
-			))?,
-		])
-		.try_into()
-		.expect("requests vec length should be 5");
-
-		let [
-			popular_resp,
-			new_resp,
-			latest_resp,
-			trending_resp,
-			completed_resp,
-		] = responses;
-
-		let top_popular: Vec<Manga> = popular_resp
-			.ok()
-			.and_then(|r| r.get_html().ok())
-			.map(|html| parse_manga_html(html).entries)
-			.unwrap_or_default()
-			.into_iter()
-			.take(5)
-			.collect();
-
-		let detail_responses = Request::send_all(
-			top_popular
-				.iter()
-				.map(|m| Request::get(format!("{}{}", BASE_URL, m.key)).unwrap()),
-		);
-
-		let mut popular_entries: Vec<Manga> = Vec::new();
-		for (manga, detail_resp) in top_popular.into_iter().zip(detail_responses) {
-			if let Some(detail_html) = detail_resp.ok().and_then(|r| r.get_html().ok()) {
-				let description = detail_html
-					.select_first(&params.details_description_selector)
-					.and_then(|el| el.text());
-				let cover = detail_html
-					.select_first(&params.details_cover_selector)
-					.and_then(|img| img.img_attr(false))
-					.or(manga.cover);
-				let tags: Option<Vec<String>> = detail_html
-					.select(&params.details_tag_selector)
-					.map(|els| {
-						els.filter_map(|el| el.text())
-							.filter(|s: &String| !s.is_empty())
-							.collect()
-					})
-					.filter(|v: &Vec<String>| !v.is_empty());
-				popular_entries.push(Manga {
-					key: manga.key,
-					title: manga.title,
-					cover,
-					description,
-					tags,
-					..Default::default()
-				});
-			} else {
-				popular_entries.push(manga);
-			}
-		}
-
+		let html = Request::get(BASE_URL)?.html()?;
 		let mut components: Vec<HomeComponent> = Vec::new();
 
-		components.push(HomeComponent {
-			title: Some(String::from("Popular Series")),
-			value: HomeComponentValue::BigScroller {
-				entries: popular_entries,
-				auto_scroll_interval: Some(5.0),
-			},
-			..Default::default()
-		});
+		let hero_entries: Vec<Manga> = html
+			.select("#aqua-hero-slider article.aqua-hero-slide")
+			.map(|items| {
+				items
+					.filter_map(|item| {
+						let link = item.select_first(".aqua-hero-slide__title a")?;
+						let href = link.attr("href")?;
+						let title = link.text()?;
+						let cover = item
+							.select_first(".aqua-hero-slide__cover")
+							.and_then(|img| img.img_attr(false));
+						let description = item
+							.select_first(".aqua-hero-slide__excerpt")
+							.and_then(|el| el.text());
+						let tags = item
+							.select(".aqua-hero-slide__genre")
+							.map(|els| {
+								els.filter_map(|el| el.text())
+									.filter(|s| !s.is_empty())
+									.collect::<Vec<_>>()
+							})
+							.filter(|v| !v.is_empty());
 
-		if let Some(html) = new_resp.ok().and_then(|r| r.get_html().ok()) {
+						Some(Manga {
+							key: strip_base(href),
+							title,
+							cover,
+							description,
+							tags,
+							..Default::default()
+						})
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+
+		if !hero_entries.is_empty() {
 			components.push(HomeComponent {
-				title: Some(String::from("New Comic Releases")),
-				value: HomeComponentValue::Scroller {
-					entries: manga_to_links(parse_manga_html(html).entries),
-					listing: Some(make_listing("New Releases", "New Releases")),
+				title: Some(String::from("Popular Today")),
+				value: HomeComponentValue::BigScroller {
+					entries: hero_entries,
+					auto_scroll_interval: Some(5.0),
 				},
 				..Default::default()
 			});
 		}
 
-		let latest_html = latest_resp?.get_html()?;
-		let latest_entries: Vec<MangaWithChapter> = latest_html
-			.select(".page-item-detail")
+		let popular_today: Vec<Link> = html
+			.select("#aqua-popular-scroll a.aqua-popular-card")
 			.map(|items| {
 				items
-					.take(10)
 					.filter_map(|item| {
-						let href = item.select_first("a").and_then(|a| a.attr("href"))?;
-						let title = item.select_first(".post-title").and_then(|el| el.text())?;
-						let key = strip_base(href);
-						let cover = item.select_first("img").and_then(|img| img.img_attr(false));
-						let chapter_key = strip_base(
-							item.select_first(".chapter-item a")
-								.and_then(|a| a.attr("href"))
-								.unwrap_or_default(),
-						);
-						let chapter_title =
-							item.select_first(".chapter-item a").and_then(|a| a.text());
-						let date_uploaded = item
-							.select_first(".post-on .c-new-tag")
-							.and_then(|a| a.attr("title"))
-							.map(|s: String| helpers::parse_chapter_date(params, s.trim()));
-						Some(MangaWithChapter {
-							manga: Manga {
-								key,
+						let href = item.attr("href")?;
+						let title = item
+							.select_first(".aqua-popular-card__title")
+							.and_then(|el| el.text())?;
+						let cover = item
+							.select_first(".aqua-popular-card__cover")
+							.and_then(|img| img.img_attr(false));
+						Some(
+							Manga {
+								key: strip_base(href),
 								title,
 								cover,
 								..Default::default()
-							},
+							}
+							.into(),
+						)
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+
+		if !popular_today.is_empty() {
+			components.push(HomeComponent {
+				title: Some(String::from("Trending Now")),
+				value: HomeComponentValue::Scroller {
+					entries: popular_today,
+					listing: Some(make_listing("Popular")),
+				},
+				..Default::default()
+			});
+		}
+
+		let latest_entries: Vec<MangaWithChapter> = html
+			.select("#aqua-latest-section .aqua-manga-grid article.aqua-manga-card")
+			.map(|items| {
+				items
+					.take(15)
+					.filter_map(|item| {
+						let manga = parse_manga_card(&item)?;
+						let pill = item.select_first(".aqua-chapter-pill")?;
+						let chapter_key = strip_base(pill.attr("href").unwrap_or_default());
+						let chapter_title = pill
+							.select_first(".aqua-chapter-pill__name")
+							.and_then(|el| el.text());
+						let date_uploaded = pill
+							.select_first(".aqua-chapter-pill__time")
+							.and_then(|el| el.text())
+							.and_then(|s| parse_pill_date(params, s.trim()));
+						Some(MangaWithChapter {
+							manga,
 							chapter: Chapter {
 								key: chapter_key,
 								title: chapter_title,
@@ -262,33 +315,93 @@ impl Impl for AquaManga {
 					.collect()
 			})
 			.unwrap_or_default();
-		components.push(HomeComponent {
-			title: Some(String::from("Latest Updates")),
-			value: HomeComponentValue::MangaChapterList {
-				page_size: Some(5),
-				entries: latest_entries,
-				listing: Some(make_listing("Latest Updates", "Latest Updates")),
-			},
-			..Default::default()
-		});
 
-		if let Some(html) = trending_resp.ok().and_then(|r| r.get_html().ok()) {
+		if !latest_entries.is_empty() {
 			components.push(HomeComponent {
-				title: Some(String::from("Trending")),
-				value: HomeComponentValue::Scroller {
-					entries: manga_to_links(parse_manga_html(html).entries),
-					listing: Some(make_listing("Trending", "Trending")),
+				title: Some(String::from("Latest Updates")),
+				value: HomeComponentValue::MangaChapterList {
+					page_size: Some(5),
+					entries: latest_entries,
+					listing: Some(make_listing("Latest Updates")),
 				},
 				..Default::default()
 			});
 		}
 
-		if let Some(html) = completed_resp.ok().and_then(|r| r.get_html().ok()) {
+		let new_series: Vec<Link> = html
+			.select("#aqua-new-series-scroll a.aqua-manga-card")
+			.map(|items| {
+				items
+					.filter_map(|item| {
+						let href = item.attr("href")?;
+						let title = item
+							.select_first(".aqua-manga-card__title")
+							.and_then(|el| el.text())?;
+						let cover = item
+							.select_first(".aqua-manga-card__cover")
+							.and_then(|img| img.img_attr(false));
+						Some(
+							Manga {
+								key: strip_base(href),
+								title,
+								cover,
+								..Default::default()
+							}
+							.into(),
+						)
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+
+		if !new_series.is_empty() {
 			components.push(HomeComponent {
-				title: Some(String::from("Latest Completed")),
+				title: Some(String::from("New Series")),
 				value: HomeComponentValue::Scroller {
-					entries: manga_to_links(parse_manga_html(html).entries),
-					listing: Some(make_listing("Latest Completed", "Latest Completed")),
+					entries: new_series,
+					listing: Some(make_listing("New Series")),
+				},
+				..Default::default()
+			});
+		}
+
+		let ranked_entries: Vec<Link> = html
+			.select(
+				"section.aqua-ranking ol.aqua-ranking__list[data-range='week'] li.aqua-rank-item",
+			)
+			.map(|items| {
+				items
+					.filter_map(|item| {
+						let link = item.select_first("a.aqua-rank-item__link")?;
+						let href = link.attr("href")?;
+						let title = item
+							.select_first(".aqua-rank-item__title")
+							.and_then(|el| el.text())?;
+						let cover = item
+							.select_first(".aqua-rank-item__cover img")
+							.and_then(|img| img.img_attr(false));
+						Some(
+							Manga {
+								key: strip_base(href),
+								title,
+								cover,
+								..Default::default()
+							}
+							.into(),
+						)
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+
+		if !ranked_entries.is_empty() {
+			components.push(HomeComponent {
+				title: Some(String::from("Most Popular")),
+				value: HomeComponentValue::MangaList {
+					ranking: true,
+					page_size: Some(5),
+					entries: ranked_entries,
+					listing: Some(make_listing("Most Views")),
 				},
 				..Default::default()
 			});
@@ -322,15 +435,15 @@ impl Impl for AquaManga {
 			FilterItem {
 				title: String::from("Completed"),
 				values: Some(vec![FilterValue::Select {
-					id: String::from("status[]"),
-					value: String::from("Completed"),
+					id: String::from("manga_status"),
+					value: String::from("end"),
 				}]),
 			},
 			FilterItem {
 				title: String::from("Ongoing"),
 				values: Some(vec![FilterValue::Select {
-					id: String::from("status[]"),
-					value: String::from("Ongoing"),
+					id: String::from("manga_status"),
+					value: String::from("on-going"),
 				}]),
 			},
 		];
@@ -356,85 +469,70 @@ impl Impl for AquaManga {
 	}
 }
 
+fn build_archive_url(page: i32, query: Option<&str>) -> String {
+	let base = if page <= 1 {
+		format!("{}/manga/", BASE_URL)
+	} else {
+		format!("{}/manga/page/{}/", BASE_URL, page)
+	};
+	match query {
+		Some(qs) if !qs.is_empty() => format!("{base}?{qs}"),
+		_ => base,
+	}
+}
+
 fn strip_base(s: String) -> String {
 	s.strip_prefix(BASE_URL).map(String::from).unwrap_or(s)
 }
 
-fn parse_manga_html(html: aidoku::imports::html::Document) -> MangaPageResult {
-	let mut entries: Vec<Manga> = Vec::new();
-
-	if let Some(items) = html.select(".col-6.col-md-3") {
-		for item in items {
-			let Some(link) = item.select_first(".item-thumb a") else {
-				continue;
-			};
-			let Some(href) = link.attr("href") else {
-				continue;
-			};
-			let Some(title) = link.attr("title") else {
-				continue;
-			};
-			let key = strip_base(href);
-			let cover = item
-				.select_first(".item-thumb img")
-				.and_then(|img| img.img_attr(false));
-			entries.push(Manga {
-				key,
-				title,
-				cover,
-				..Default::default()
-			});
-		}
+fn parse_pill_date(params: &madara::Params, s: &str) -> Option<i64> {
+	if s.is_empty() {
+		return None;
 	}
-
-	if entries.is_empty()
-		&& let Some(items) = html.select(".c-tabs-item__content")
-	{
-		for item in items {
-			let Some(href) = item
-				.select_first(".tab-thumb a")
-				.and_then(|a| a.attr("href"))
-			else {
-				continue;
-			};
-			let Some(title) = item.select_first(".post-title a").and_then(|el| el.text()) else {
-				continue;
-			};
-			let key = strip_base(href);
-			let cover = item
-				.select_first(".tab-thumb img")
-				.and_then(|img| img.img_attr(false));
-			entries.push(Manga {
-				key,
-				title,
-				cover,
-				..Default::default()
-			});
-		}
+	if s.contains(' ') {
+		return Some(helpers::parse_chapter_date(params, s));
 	}
+	let split_idx = s.find(|c: char| !c.is_ascii_digit())?;
+	let num = s[..split_idx].parse::<i64>().ok()?;
+	let unit = &s[split_idx..];
+	let mult = match unit {
+		"s" => 1,
+		"m" => 60,
+		"h" => 3600,
+		"d" => 86400,
+		"w" => 7 * 86400,
+		"mo" => 30 * 86400,
+		"y" => 365 * 86400,
+		_ => return None,
+	};
+	Some(current_date() - num * mult)
+}
 
-	if entries.is_empty()
-		&& let Some(items) = html.select(".page-item-detail")
-	{
-		for item in items {
-			let Some(href) = item.select_first("a").and_then(|a| a.attr("href")) else {
-				continue;
-			};
-			let Some(title) = item.select_first(".post-title").and_then(|el| el.text()) else {
-				continue;
-			};
-			let key = strip_base(href);
-			let cover = item.select_first("img").and_then(|img| img.img_attr(false));
-			entries.push(Manga {
-				key,
-				title,
-				cover,
-				..Default::default()
-			});
-		}
-	}
+fn parse_manga_card(item: &Element) -> Option<Manga> {
+	let link = item.select_first(".aqua-manga-card__title a")?;
+	let href = link.attr("href")?;
+	let title = link.text()?;
+	let cover = item
+		.select_first(".aqua-manga-card__cover")
+		.and_then(|img| img.img_attr(false));
+	Some(Manga {
+		key: strip_base(href),
+		title,
+		cover,
+		..Default::default()
+	})
+}
 
-	let has_next_page = html.select_first("a[class*='next']").is_some();
+fn parse_manga_html(html: Document) -> MangaPageResult {
+	let entries: Vec<Manga> = html
+		.select("article.aqua-manga-card")
+		.map(|items| items.filter_map(|item| parse_manga_card(&item)).collect())
+		.unwrap_or_default();
+
+	let has_next_page = html
+		.select_first(".aqua-archive-pagination a.next.page-numbers, a.next.page-numbers")
+		.is_some();
+
 	MangaPageResult {
 		entries,
 		has_next_page,
@@ -449,6 +547,7 @@ register_source!(
 	Madara<AquaManga>,
 	ListingProvider,
 	Home,
+	DeepLinkHandler,
 	MigrationHandler,
 	ImageRequestProvider
 );
