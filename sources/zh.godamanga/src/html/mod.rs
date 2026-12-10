@@ -3,10 +3,7 @@ use aidoku::{
 	Manga, MangaPageResult, MangaStatus, Result, Viewer,
 	alloc::{String, Vec, string::ToString as _, vec},
 	error,
-	imports::{
-		html::{Document, ElementList},
-		net::Request,
-	},
+	imports::html::{Document, ElementList},
 	prelude::*,
 };
 
@@ -18,24 +15,22 @@ pub trait MangaPage {
 impl MangaPage for Document {
 	fn update_details(&self, manga: &mut Manga) -> Result<()> {
 		let ids = manga.key.split("/").collect::<Vec<&str>>();
-		let base_url = base_url()?;
-		let url = format!("{}/manga/{}", base_url, ids[0]);
-		let html = Request::get(&url)?.header("Origin", &base_url).html()?;
+		let url = format!("{}/manga/{}", base_url()?, ids[0]);
 
-		let mid = html
+		let mid = self
 			.select_first("#mangachapters")
 			.and_then(|e| e.attr("data-mid"))
 			.unwrap_or_default();
-		manga.cover = html
+		manga.cover = self
 			.select_first("meta[property='og:image']")
 			.and_then(|e| e.attr("content"))
 			.map(handle_cover_url);
-		manga.title = html
+		manga.title = self
 			.select_first("title")
 			.and_then(|e| e.text())
 			.map(|t| t.replace("-G站漫畫", ""))
 			.unwrap_or_default();
-		let author = html
+		let author = self
 			.select("a[href*=author]>span")
 			.map(|elements| {
 				elements
@@ -45,10 +40,10 @@ impl MangaPage for Document {
 					.join(", ")
 			})
 			.unwrap_or_default();
-		let description = html
+		let description = self
 			.select_first(".text-medium.my-unit-md")
 			.and_then(|e| e.text());
-		let categories = html
+		let categories = self
 			.select(".py-1>a:not([href*=author])>span")
 			.map(|elements| {
 				elements
@@ -65,7 +60,7 @@ impl MangaPage for Document {
 					.filter(|a| !a.is_empty())
 					.collect::<Vec<String>>()
 			});
-		let status = html
+		let status = self
 			.select_first("h1 span")
 			.and_then(|span| span.text())
 			.map(|text| match text.trim() {

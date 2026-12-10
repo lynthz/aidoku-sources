@@ -117,7 +117,7 @@ impl ListingProvider for Godamanga {
 			_ => bail!("Invalid listing"),
 		};
 
-		let html = Request::get(url)?.header("Origin", &base_url).html()?;
+		let html = net::uncached_request(&url, &base_url)?.html()?;
 
 		html.manga_page_result()
 	}

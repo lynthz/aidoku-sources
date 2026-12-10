@@ -1,9 +1,8 @@
-use crate::{API_URL, base_url};
+use crate::{API_URL, base_url, net::uncached_request};
 use aidoku::{
 	Chapter, Result,
 	alloc::{Vec, string::ToString as _, vec},
 	error,
-	imports::net::Request,
 	prelude::format,
 };
 use chrono::DateTime;
@@ -41,10 +40,13 @@ pub struct ChapterList;
 impl ChapterList {
 	pub fn get_chapters(manga_id: &str) -> Result<Vec<Chapter>> {
 		let ids = manga_id.split("/").collect::<Vec<&str>>();
-		let url = format!("{}/api/manga/get?mid={}&mode=all", API_URL, ids[1]);
+		let mid = ids
+			.get(1)
+			.copied()
+			.ok_or_else(|| error!("Missing manga id"))?;
+		let url = format!("{}/api/manga/get?mid={}&mode=all", API_URL, mid);
 		let base_url = base_url()?;
-		let json: serde_json::Value = Request::get(url.clone())?
-			.header("Origin", &base_url)
+		let json: serde_json::Value = uncached_request(&url, &base_url)?
 			.header("Referer", &base_url)
 			.send()?
 			.get_json()?;

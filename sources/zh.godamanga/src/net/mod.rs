@@ -3,7 +3,7 @@ use aidoku::{
 	FilterValue, Result,
 	alloc::{String, Vec, string::ToString as _},
 	helpers::uri::encode_uri,
-	imports::net::Request,
+	imports::{net::Request, std::current_date},
 	prelude::*,
 };
 use core::fmt::{Display, Formatter, Result as FmtResult};
@@ -50,6 +50,17 @@ const TAG_IDS: &[&str] = &[
 	"zhandou",
 ];
 
+/// Builds a GET request with a timestamp query parameter and no-cache headers
+/// so neither Aidoku's local URLCache nor Cloudflare's edge cache serves stale data.
+pub fn uncached_request(url: &str, base_url: &str) -> Result<Request> {
+	let sep = if url.contains('?') { '&' } else { '?' };
+	let bust_url = format!("{url}{sep}_t={}", current_date());
+	Ok(Request::get(bust_url)?
+		.header("Origin", base_url)
+		.header("Cache-Control", "no-cache")
+		.header("Pragma", "no-cache"))
+}
+
 #[derive(Clone)]
 pub enum Url {
 	Filter { genre: String, page: i32 },
@@ -60,8 +71,8 @@ pub enum Url {
 impl Url {
 	pub fn request(&self) -> Result<Request> {
 		let base_url = base_url()?;
-		let url = self.to_string()?;
-		let mut request = Request::get(url)?.header("Origin", &base_url);
+		let url = format!("{base_url}{self}");
+		let mut request = uncached_request(&url, &base_url)?;
 
 		// Add special referer for search requests
 		if let Url::Search { .. } = self {
@@ -90,7 +101,7 @@ impl Url {
 				FilterValue::Text { value, .. } => {
 					// Title search
 					return Ok(Self::Search {
-						query: encode_uri(value.clone()),
+						query: encode_uri(value),
 						page,
 					});
 				}
@@ -116,11 +127,6 @@ impl Url {
 
 	pub fn manga(id: String) -> Self {
 		Self::Manga { id }
-	}
-
-	/// Returns the absolute URL with the selected base URL prepended.
-	pub fn to_string(&self) -> Result<String> {
-		Ok(format!("{}{}", base_url()?, self))
 	}
 }
 

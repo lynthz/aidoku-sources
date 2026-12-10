@@ -1,10 +1,9 @@
 use crate::json::chapter_decoder::ChapterImageDecoder;
-use crate::{API_URL, IMG_URL, base_url};
+use crate::{API_URL, IMG_URL, base_url, net::uncached_request};
 use aidoku::{
 	Page, Result,
 	alloc::{String, Vec},
 	error,
-	imports::net::Request,
 	prelude::*,
 };
 
@@ -13,14 +12,17 @@ pub struct PageList;
 impl PageList {
 	pub fn get_pages(manga_id: String, chapter_id: String) -> Result<Vec<Page>> {
 		let ids = manga_id.split("/").collect::<Vec<&str>>();
+		let mid = ids
+			.get(1)
+			.copied()
+			.ok_or_else(|| error!("Missing manga id"))?;
 		let url = format!(
 			"{}/api/v2/chapter/getinfo?m={}&c={}",
-			API_URL, ids[1], chapter_id
+			API_URL, mid, chapter_id
 		);
 
 		let base_url = base_url()?;
-		let json: serde_json::Value = Request::get(url.clone())?
-			.header("Origin", &base_url)
+		let json: serde_json::Value = uncached_request(&url, &base_url)?
 			.header("Referer", &base_url)
 			.send()?
 			.get_json()?;
