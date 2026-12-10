@@ -161,21 +161,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mangabox"
-version = "0.1.0"
-dependencies = [
- "aidoku",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "mangakakalot"
 version = "0.1.0"
 dependencies = [
  "aidoku",
  "aidoku-test",
- "mangabox",
+ "serde",
 ]
 
 [[package]]

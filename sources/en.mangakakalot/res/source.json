@@ -1,12 +1,9 @@
 {
 	"info": {
 		"id": "en.mangakakalot",
-		"name": "MangaKakalot",
-		"version": 5,
-		"urls": [
-			"https://www.mangakakalot.gg",
-			"https://www.mangakakalove.com"
-		],
+		"name": "MangaGoku",
+		"version": 6,
+		"url": "https://www.mangagoku.com",
 		"contentRating": 1,
 		"languages": ["en"],
 		"minAppVersion": "0.7.1"
@@ -30,9 +27,7 @@
 		}
 	],
 	"config": {
-		"allowsBaseUrlSelect": true,
 		"supportsAuthorSearch": true,
-		"supportsTagSearch": true,
-		"hidesFiltersWhileSearching": true
+		"supportsTagSearch": true
 	}
 }

@@ -1,23 +1,15 @@
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::panic)]
 
 use super::*;
 use aidoku::{
-	Listing, ListingProvider, Manga, MangaPageResult, PageContent, Result,
-	alloc::vec,
-	imports::{
-		defaults::{DefaultValue, defaults_set},
-		std::sleep,
-	},
+	Listing, ListingProvider, Manga, MangaPageResult, PageContent, alloc::vec, imports::std::sleep,
 };
 use aidoku_test::aidoku_test;
 
 const MANGA_KEY: &str = "/manga/solo-leveling";
 
-const MIRROR_URL: &str = "https://www.mangakakalove.com";
-
-fn source() -> MangaBox<MangaKakalot> {
-	sleep(3);
-	defaults_set("url", DefaultValue::String(MIRROR_URL.into()));
+fn source() -> MangaGoku {
+	sleep(1);
 	Source::new()
 }
 
@@ -28,33 +20,15 @@ fn listing(id: &str) -> Listing {
 	}
 }
 
-/// A 429 comes back as a page that parses into no entries at all, so give a request a couple of
-/// extra tries before calling it a failure.
-fn with_retry(mut fetch: impl FnMut() -> Result<MangaPageResult>) -> MangaPageResult {
-	for attempt in 1..=3 {
-		let result = fetch().expect("request failed");
-		if !result.entries.is_empty() {
-			return result;
-		}
-		assert!(attempt < 3, "no entries after {attempt} attempts");
-		sleep(10);
-	}
-	unreachable!()
-}
-
 fn assert_entries(result: &MangaPageResult) {
-	// the catalog spans thousands of pages, so the first one is never last
 	assert!(result.has_next_page);
+	assert!(
+		result.entries.len() >= 10,
+		"only {} entries",
+		result.entries.len()
+	);
 
-	let mut count = 0;
 	for manga in &result.entries {
-		// each page carries one hidden ad placeholder that matches the item selector and
-		// comes through as an empty entry
-		if manga.key == "#" {
-			continue;
-		}
-		count += 1;
-
 		assert!(
 			manga.key.starts_with("/manga/"),
 			"unexpected key {:?} (title {:?})",
@@ -69,39 +43,64 @@ fn assert_entries(result: &MangaPageResult) {
 				.is_some_and(|cover| cover.starts_with("https://"))
 		);
 	}
-
-	assert!(count >= 10, "only {count} entries");
 }
 
 #[aidoku_test]
 fn browse_test() {
 	let source = source();
-	let result = with_retry(|| source.get_search_manga_list(None, 1, vec![]));
+	let result = source
+		.get_search_manga_list(None, 1, vec![])
+		.expect("browse failed");
 
 	assert_entries(&result);
 }
 
-/// The listings are what broke: every one of them goes through `/genre/all?filter=`, which the
-/// main url refuses with a cloudflare challenge while the home page keeps loading.
 #[aidoku_test]
 fn listings_test() {
 	let source = source();
 
 	for id in ["latest", "hot", "new", "completed"] {
-		let result = with_retry(|| source.get_manga_list(listing(id), 1));
+		let result = source
+			.get_manga_list(listing(id), 1)
+			.expect("listing failed");
 
 		assert_entries(&result);
-		sleep(3);
+		sleep(1);
 	}
 }
 
 #[aidoku_test]
 fn search_test() {
 	let source = source();
-	let result =
-		with_retry(|| source.get_search_manga_list(Some("solo leveling".into()), 1, vec![]));
+	let result = source
+		.get_search_manga_list(Some("solo leveling".into()), 1, vec![])
+		.expect("search failed");
 
 	assert!(result.entries.iter().any(|manga| manga.key == MANGA_KEY));
+}
+
+#[aidoku_test]
+fn filter_test() {
+	let source = source();
+	let result = source
+		.get_search_manga_list(
+			None,
+			1,
+			vec![
+				FilterValue::Select {
+					id: "status".into(),
+					value: "completed".into(),
+				},
+				FilterValue::MultiSelect {
+					id: "genres".into(),
+					included: vec!["action".into(), "fantasy".into()],
+					excluded: vec![],
+				},
+			],
+		)
+		.expect("filter search failed");
+
+	assert_entries(&result);
 }
 
 #[aidoku_test]
@@ -120,6 +119,7 @@ fn manga_details_test() {
 	assert_eq!(manga.title, "Solo Leveling");
 	assert!(manga.cover.is_some());
 	assert!(manga.description.is_some());
+	assert!(manga.authors.as_ref().is_some_and(|a| !a.is_empty()));
 	assert!(
 		manga
 			.url
@@ -128,7 +128,6 @@ fn manga_details_test() {
 	);
 
 	let chapters = manga.chapters.expect("no chapters");
-	// the chapter api pages 500 at a time, so this also covers a series past a single page
 	assert!(chapters.len() >= 200);
 
 	for chapter in &chapters {
@@ -161,7 +160,7 @@ fn page_list_test() {
 		.take()
 		.and_then(|chapters| chapters.into_iter().next())
 		.expect("no chapters");
-	sleep(3);
+	sleep(1);
 
 	let pages = source
 		.get_page_list(manga, chapter)
