@@ -4,13 +4,10 @@
 		"id": "sort",
 		"options": [
 			"Best Match",
-			"Updated Date",
-			"Uploaded Date",
-			"Created Date",
-			"Rating",
-			"View Count",
-			"Follow Count",
-			"Chapter Count",
+			"Most Read",
+			"Latest Chapter",
+			"Recently Added",
+			"Top Rated",
 			"Year",
 			"Title"
 		]
@@ -35,6 +32,23 @@
 	},
 	{
 		"type": "multi-select",
+		"id": "origins",
+		"title": "Format",
+		"options": [
+			"Manga",
+			"Manhwa",
+			"Manhua",
+			"Comics"
+		],
+		"ids": [
+			"ja",
+			"ko",
+			"zh",
+			"en"
+		]
+	},
+	{
+		"type": "multi-select",
 		"id": "demographics",
 		"title": "Demographic",
 		"options": [
@@ -54,46 +68,19 @@
 	},
 	{
 		"type": "multi-select",
-		"id": "languages",
-		"title": "Original Language",
-		"options": [
-			"Japanese",
-			"Japanese (Romanized)",
-			"Korean",
-			"Korean (Romanized)",
-			"Chinese",
-			"Chinese (Hong Kong)",
-			"Chinese (Romanized)",
-			"English",
-			"Other"
-		],
-		"ids": [
-			"ja",
-			"ja-ro",
-			"ko",
-			"ko-ro",
-			"zh",
-			"zh-hk",
-			"zh-ro",
-			"en",
-			"xx"
-		]
-	},
-	{
-		"type": "multi-select",
 		"id": "statuses",
 		"title": "Publication Status",
 		"options": [
 			"Ongoing",
 			"Completed",
-			"Hiatus",
+			"On Hiatus",
 			"Cancelled"
 		],
 		"ids": [
-			"Ongoing",
-			"Complete",
-			"Hiatus",
-			"Canceled"
+			"ongoing",
+			"completed",
+			"hiatus",
+			"cancelled"
 		]
 	},
 	{
@@ -111,15 +98,21 @@
 	},
 	{
 		"type": "select",
-		"id": "exclude_mode",
-		"title": "Excluded Tags Must Match",
+		"id": "score",
+		"title": "Minimum Rating",
 		"options": [
 			"Any",
-			"All"
+			"6+",
+			"7+",
+			"8+",
+			"9+"
 		],
 		"ids": [
-			"any",
-			"all"
+			"",
+			"6",
+			"7",
+			"8",
+			"9"
 		]
 	},
 	{
@@ -132,7 +125,7 @@
 		"type": "range",
 		"id": "year",
 		"title": "Release Year",
-		"min": 1900
+		"min": 1930
 	},
 	{
 		"type": "range",

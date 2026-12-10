@@ -2,7 +2,7 @@
 	"info": {
 		"id": "en.toonkotsu",
 		"name": "Toonkotsu",
-		"version": 2,
+		"version": 3,
 		"url": "https://toonkotsu.com",
 		"contentRating": 1,
 		"minAppVersion": "0.9.0",
@@ -12,28 +12,48 @@
 	},
 	"listings": [
 		{
-			"id": "views",
+			"id": "popular",
+			"name": "Most Popular"
+		},
+		{
+			"id": "followed",
 			"name": "Most Read"
 		},
 		{
-			"id": "trending",
-			"name": "Trending"
+			"id": "views",
+			"name": "Most Viewed"
 		},
 		{
-			"id": "seasonal",
-			"name": "This Season"
+			"id": "fresh",
+			"name": "New and Popular"
 		},
 		{
-			"id": "gems",
-			"name": "Hidden Gems"
+			"id": "latest",
+			"name": "Latest Titles"
 		},
 		{
-			"id": "new",
+			"id": "rated",
+			"name": "Top Rated"
+		},
+		{
+			"id": "added",
 			"name": "Recently Added"
 		},
 		{
 			"id": "completed",
-			"name": "Completed"
+			"name": "Finished and Loved"
+		},
+		{
+			"id": "year",
+			"name": "Best of the Year"
+		},
+		{
+			"id": "short",
+			"name": "Short Reads"
+		},
+		{
+			"id": "binge",
+			"name": "Long and Finished"
 		}
 	],
 	"config": {

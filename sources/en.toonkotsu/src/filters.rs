@@ -1,17 +1,18 @@
 use crate::{
 	Toonkotsu,
-	api::{self, BASE_URL, json_request},
-	helpers::is_unlisted_tag,
-	models::{Facet, Facets},
+	api::{self, rsc_request},
+	helpers::extract_json_array,
+	models::BrowseTag,
 	settings,
 };
 use aidoku::{
 	DynamicFilters, DynamicSettings, Filter, GroupSetting, MultiSelectFilter, MultiSelectSetting,
 	Result, Setting,
-	alloc::{String, Vec, format, vec},
+	alloc::{String, Vec, vec},
+	prelude::*,
 };
 
-/// The site's tag picker groups, which all filter one parameter.
+/// The site's tag groups, which all filter `tags` / `without` on `/api/browse`.
 pub const GROUPS: &[(&str, &str)] = &[
 	("genres", "Genres"),
 	("themes", "Themes"),
@@ -19,53 +20,45 @@ pub const GROUPS: &[(&str, &str)] = &[
 	("format", "Format"),
 ];
 
-/// Uncategorised tags the site's picker files under themes rather than genres.
-const THEME_TAGS: &[&str] = &[
-	"School Life",
-	"Martial Arts",
-	"Harem",
-	"Isekai",
-	"Gender Bender",
-	"Mecha",
-	"Supernatural",
-	"Historical",
-];
-
-const CONTENT_TAGS: &[&str] = &["Ecchi", "Mature", "Smut", "Adult", "Hentai"];
-
-/// The picker reads every categorised tag as a theme, and leaves the main genres without one.
-pub fn group_index(name: &str, category: Option<&str>) -> usize {
-	if category.is_some_and(|category| !category.is_empty()) || THEME_TAGS.contains(&name) {
-		1
-	} else if CONTENT_TAGS.contains(&name) {
-		2
-	} else if name == "Doujinshi" {
-		3
-	} else {
-		0
+fn group_index(group: Option<&str>) -> usize {
+	match group {
+		Some("theme") => 1,
+		Some("content") => 2,
+		Some("format") => 3,
+		_ => 0,
 	}
 }
 
-/// Tags the site offers for browsing, leaving out the explicit ones unless pornographic titles
-/// are on, as the site does.
-fn listed_facets() -> Result<Vec<Facet>> {
-	let sfw = u8::from(api::sfw(&settings::content_ratings()));
-	let facets: Facets =
-		api::parse(json_request(format!("{BASE_URL}/cdn/v1/facets?sfw={sfw}"))?.send()?)?;
-	Ok(facets
-		.genres
-		.unwrap_or_default()
+/// Fetches the site's browse tag list, omitting explicit `content` tags (and `Hentai`/`Smut`)
+/// unless pornographic titles are enabled.
+fn listed_tags() -> Result<Vec<BrowseTag>> {
+	let rsc = api::parse_text(rsc_request("/browse?_rsc")?.send()?)?;
+	let array = extract_json_array(&rsc, "\"tags\":[")
+		.ok_or_else(|| error!("Toonkotsu did not return browse tags"))?;
+	let tags: Vec<BrowseTag> = serde_json::from_str(array)
+		.map_err(|_| error!("Toonkotsu returned unreadable browse tags"))?;
+	let allow_pornographic = settings::content_ratings()
+		.iter()
+		.any(|rating| rating == "pornographic");
+	Ok(tags
 		.into_iter()
-		.filter(|facet| !is_unlisted_tag(&facet.name))
+		.filter(|tag| {
+			if allow_pornographic {
+				true
+			} else {
+				tag.group.as_deref() != Some("content")
+					&& tag.name != "Hentai"
+					&& tag.name != "Smut"
+			}
+		})
 		.collect())
 }
 
 impl DynamicFilters for Toonkotsu {
 	fn get_dynamic_filters(&self) -> Result<Vec<Filter>> {
 		let mut grouped: Vec<Vec<String>> = vec![Vec::new(); GROUPS.len()];
-
-		for facet in listed_facets()? {
-			grouped[group_index(&facet.name, facet.category.as_deref())].push(facet.name);
+		for tag in listed_tags()? {
+			grouped[group_index(tag.group.as_deref())].push(tag.name);
 		}
 
 		Ok(GROUPS
@@ -89,13 +82,10 @@ impl DynamicFilters for Toonkotsu {
 	}
 }
 
-/// The tag list lives on the site, so hidden tags are offered from it.
+/// Hidden tags are populated from the site's tag list.
 impl DynamicSettings for Toonkotsu {
 	fn get_dynamic_settings(&self) -> Result<Vec<Setting>> {
-		let mut tags: Vec<String> = listed_facets()?
-			.into_iter()
-			.map(|facet| facet.name)
-			.collect();
+		let mut tags: Vec<String> = listed_tags()?.into_iter().map(|tag| tag.name).collect();
 		tags.sort();
 		Ok(vec![
 			GroupSetting {

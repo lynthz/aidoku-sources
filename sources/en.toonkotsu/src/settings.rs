@@ -1,13 +1,25 @@
 use aidoku::{
-	alloc::{String, Vec, vec},
+	alloc::{String, Vec},
 	imports::defaults::defaults_get,
 };
 
 /// Pornographic titles are opt-in, as they are on the site.
 const DEFAULT_RATINGS: &[&str] = &["safe", "suggestive", "erotica"];
 
-/// The options under Types in settings.json.
-const TYPE_COUNT: usize = 5;
+/// The options under Formats in settings.json.
+const ORIGIN_COUNT: usize = 4;
+
+const DEFAULT_HOME_SECTIONS: &[&str] = &[
+	"popular",
+	"followed",
+	"views",
+	"fresh",
+	"latest",
+	"rated",
+	"added",
+	"completed",
+	"year",
+];
 
 fn stored_list(key: &str, default: &[&str]) -> Vec<String> {
 	defaults_get::<Vec<String>>(key)
@@ -18,15 +30,12 @@ pub fn content_ratings() -> Vec<String> {
 	stored_list("contentRatings", DEFAULT_RATINGS)
 }
 
-/// The types to browse, or none when every one is on, since the catalogue then has nothing
-/// to narrow.
-pub fn types() -> Vec<String> {
-	match defaults_get::<Vec<String>>("types") {
-		// The catalogue matches nothing for a type it doesn't know, which is what clearing
-		// every type asks for.
-		Some(types) if types.is_empty() => vec!["none".into()],
-		Some(types) if types.len() < TYPE_COUNT => types,
-		_ => Vec::new(),
+/// Returns `None` when every format is enabled (no filtering needed), or `Some(list)`
+/// when a subset (including empty) is selected.
+pub fn origins() -> Option<Vec<String>> {
+	match defaults_get::<Vec<String>>("origins") {
+		Some(origins) if origins.len() < ORIGIN_COUNT => Some(origins),
+		_ => None,
 	}
 }
 
@@ -38,10 +47,6 @@ pub fn deduplicate_chapters() -> bool {
 	defaults_get::<bool>("deduplicateChapters").unwrap_or_default()
 }
 
-pub fn show_upload_size() -> bool {
-	defaults_get::<bool>("showUploadSize").unwrap_or_default()
-}
-
-pub fn home_sections() -> Option<Vec<String>> {
-	defaults_get::<Vec<String>>("homeSections")
+pub fn home_sections() -> Vec<String> {
+	stored_list("homeSections", DEFAULT_HOME_SECTIONS)
 }

@@ -10,17 +10,36 @@ mod reader;
 mod settings;
 
 use aidoku::{
-	Chapter, DeepLinkHandler, DeepLinkResult, FilterValue, ImageRequestProvider, ImageResponse,
-	Listing, ListingProvider, Manga, MangaPageResult, Page, PageContext, PageImageProcessor,
-	Result, Source,
+	Chapter, DeepLinkHandler, DeepLinkResult, FilterValue, ImageRequestProvider, Listing,
+	ListingProvider, Manga, MangaPageResult, Page, PageContext, Result, Source,
 	alloc::{String, Vec, format, string::ToString, vec},
-	imports::{canvas::ImageRef, net::Request},
+	imports::net::Request,
 	prelude::*,
 };
 use api::{BASE_URL, BrowseParams, SORTS};
-use models::{Series, SeriesDetail, chapter_list};
+use helpers::{extract_json_object, extract_rsc_comic_series};
+use models::{Series, SeriesList, chapter_list};
 
 struct Toonkotsu;
+
+fn fetch_series_detail(key: &str) -> Result<Manga> {
+	let path = format!("/manga/{key}?_rsc");
+	let rsc = api::parse_text(api::rsc_request(&path)?.send()?)?;
+	let description = extract_rsc_comic_series(&rsc).and_then(|ld| ld.description);
+	let marker = format!("\"manga\":{{\"id\":\"{key}\"");
+	let series = if let Some(json) = extract_json_object(&rsc, &marker) {
+		serde_json::from_str::<Series>(json)
+			.map_err(|_| error!("Toonkotsu returned unreadable series data"))?
+	} else {
+		let list: SeriesList = api::parse(api::titles_request(key)?.send()?)?;
+		list.items
+			.and_then(|items| items.into_iter().next())
+			.ok_or_else(|| error!("Toonkotsu did not return this series"))?
+	};
+	series
+		.into_full_manga(description)
+		.ok_or_else(|| error!("Toonkotsu did not return this series"))
+}
 
 impl Source for Toonkotsu {
 	fn new() -> Self {
@@ -38,16 +57,12 @@ impl Source for Toonkotsu {
 			.map(str::trim)
 			.and_then(helpers::keys_from_url)
 		{
-			let detail: SeriesDetail = api::parse(api::series_request(&key)?.send()?)?;
-			let entry = detail
-				.series
-				.into_manga()
-				.ok_or_else(|| error!("Toonkotsu did not return this series"))?;
 			return Ok(MangaPageResult {
-				entries: vec![entry],
+				entries: vec![fetch_series_detail(&key)?],
 				has_next_page: false,
 			});
 		}
+
 		let mut params = BrowseParams {
 			query: query.unwrap_or_default(),
 			..BrowseParams::new("relevance", page)
@@ -62,19 +77,13 @@ impl Source for Toonkotsu {
 				} if id == "sort" => {
 					if let Some(sort) = SORTS.get(index as usize) {
 						params.sort = (*sort).into();
-						// Every other sort reads best first by default, so Title starts at A.
-						let ascending = if *sort == "title" {
-							!ascending
-						} else {
-							ascending
-						};
-						params.order = if ascending { "asc" } else { "desc" }.into();
+						params.reverse = ascending;
 					}
 				}
 				FilterValue::Select { id, value } => match id.as_str() {
 					"genre_mode" => params.genre_mode = value,
-					"exclude_mode" => params.exclude_mode = value,
-					// Sent when a tag is tapped
+					"score" => params.score = value,
+					// Sent when a tag is tapped on a title page
 					"genre" => params.included_genres.push(value),
 					_ => {}
 				},
@@ -100,10 +109,10 @@ impl Source for Toonkotsu {
 				} => match id.as_str() {
 					"demographics" => params.demographics = included,
 					"statuses" => params.statuses = included,
-					// Overrides the content ratings setting for this search.
+					// Overrides the content ratings / formats settings for this search.
 					"ratings" => params.ratings = included,
-					"languages" => params.original_languages = included,
-					// Every tag group filters the one pair of catalogue parameters.
+					"origins" => params.origins = Some(included),
+					// Every tag group filters the same `tags` / `without` browse parameters.
 					_ if filters::GROUPS.iter().any(|(group, _)| *group == id) => {
 						params.included_genres.extend(included);
 						params.excluded_genres.extend(excluded);
@@ -111,50 +120,51 @@ impl Source for Toonkotsu {
 					_ => {}
 				},
 				FilterValue::Check { id, value } if id == "has_chapters" => {
-					params.has_chapters = value == 1
+					params.has_chapters = value == 1;
 				}
 				_ => {}
 			}
 		}
 
-		// A hidden tag the search asks for is shown for that search.
+		// A hidden tag the search explicitly asks for is shown for that search.
 		let included = &params.included_genres;
 		params.excluded_genres.retain(|tag| !included.contains(tag));
 
-		// Best Match ranks by the search term, so the site's own order stands in without one.
+		// Best Match ranks by the search term, so Most Read stands in when there is no query.
 		if params.sort == "relevance" && params.query.is_empty() {
-			params.sort = "latest".into();
+			params.sort = "follows".into();
+		}
+
+		if params.is_empty_selection() {
+			return Ok(MangaPageResult::default());
 		}
 
 		api::series_page(
 			api::browse_request(&params)?.send()?,
 			&params.ratings,
+			params.origins.as_deref(),
+			&params.excluded_genres,
+			true,
 			Series::into_manga,
 		)
 	}
 
-	/// One request carries both the details and the chapter list.
 	fn get_manga_update(
 		&self,
 		mut manga: Manga,
 		needs_details: bool,
 		needs_chapters: bool,
 	) -> Result<Manga> {
-		let SeriesDetail { series, chapters } =
-			api::parse(api::series_request(&manga.key)?.send()?)?;
-		if needs_chapters {
-			manga.chapters = Some(chapter_list(
-				chapters.unwrap_or_default(),
-				settings::deduplicate_chapters(),
-				settings::show_upload_size(),
-			));
-		}
 		if needs_details {
-			manga.copy_from(
-				series
-					.into_full_manga()
-					.ok_or_else(|| error!("Toonkotsu did not return this series"))?,
-			);
+			manga.copy_from(fetch_series_detail(&manga.key)?);
+		}
+		if needs_chapters {
+			let data = api::parse_chapters(api::chapters_request(&manga.key)?.send()?)?;
+			manga.chapters = Some(chapter_list(
+				data.chapters.unwrap_or_default(),
+				data.numbers_reset,
+				settings::deduplicate_chapters(),
+			));
 		}
 		Ok(manga)
 	}
@@ -166,32 +176,13 @@ impl Source for Toonkotsu {
 
 impl ListingProvider for Toonkotsu {
 	fn get_manga_list(&self, listing: Listing, page: i32) -> Result<MangaPageResult> {
-		let response = home::section_request(&listing.id, page)?.send()?;
-		api::series_page(response, &settings::content_ratings(), Series::into_manga)
+		home::listing_page(&listing.id, page)
 	}
 }
 
 impl ImageRequestProvider for Toonkotsu {
 	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
 		Ok(Request::get(url)?.header("Referer", &format!("{BASE_URL}/")))
-	}
-}
-
-impl PageImageProcessor for Toonkotsu {
-	fn process_page_image(
-		&self,
-		response: ImageResponse,
-		context: Option<PageContext>,
-	) -> Result<ImageRef> {
-		let Some(context) = context else {
-			return Ok(response.image);
-		};
-		let (Some(key), Some(nonce)) = (context.get("key"), context.get("nonce")) else {
-			return Ok(response.image);
-		};
-		let mut data = response.image.data();
-		reader::decrypt_page(&mut data, key, nonce)?;
-		Ok(ImageRef::new(&data))
 	}
 }
 
@@ -213,6 +204,5 @@ register_source!(
 	DynamicFilters,
 	DynamicSettings,
 	ImageRequestProvider,
-	PageImageProcessor,
 	DeepLinkHandler
 );
