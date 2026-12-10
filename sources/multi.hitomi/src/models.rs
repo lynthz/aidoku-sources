@@ -1,42 +1,128 @@
 use aidoku::{
 	ContentRating, Manga, MangaStatus, UpdateStrategy, Viewer,
-	alloc::{String, Vec},
+	alloc::{String, Vec, string::ToString},
 	prelude::*,
 };
-use serde::Deserialize;
+use core::fmt;
+use serde::{
+	Deserialize, Deserializer,
+	de::{self, Visitor},
+};
 
 use crate::settings::{TitlePreference, get_title_preference};
 
-#[derive(Deserialize, Clone)]
-pub struct HitomiTag {
-	pub tag: String,
-	#[serde(default)]
-	pub female: String,
-	#[serde(default)]
-	pub male: String,
+fn deserialize_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+	D: Deserializer<'de>,
+{
+	struct StringOrIntVisitor;
+
+	impl Visitor<'_> for StringOrIntVisitor {
+		type Value = String;
+
+		fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+			f.write_str("a string, integer, or null")
+		}
+
+		fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+			Ok(v.into())
+		}
+
+		fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+			Ok(v)
+		}
+
+		fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+			Ok(v.to_string())
+		}
+
+		fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+			Ok(v.to_string())
+		}
+
+		fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+			Ok(String::new())
+		}
+
+		fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+			Ok(String::new())
+		}
+	}
+
+	deserializer.deserialize_any(StringOrIntVisitor)
 }
 
-#[derive(Deserialize, Clone)]
+fn deserialize_bool_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+	D: Deserializer<'de>,
+{
+	struct BoolFlagVisitor;
+
+	impl Visitor<'_> for BoolFlagVisitor {
+		type Value = bool;
+
+		fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+			f.write_str("a string, integer, boolean, or null")
+		}
+
+		fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+			Ok(v)
+		}
+
+		fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+			Ok(v == "1" || v.eq_ignore_ascii_case("true"))
+		}
+
+		fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+			Ok(v != 0)
+		}
+
+		fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+			Ok(v != 0)
+		}
+
+		fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+			Ok(false)
+		}
+
+		fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+			Ok(false)
+		}
+	}
+
+	deserializer.deserialize_any(BoolFlagVisitor)
+}
+
+#[derive(Deserialize)]
+pub struct HitomiTag {
+	pub tag: String,
+	#[serde(default, deserialize_with = "deserialize_bool_flag")]
+	pub female: bool,
+	#[serde(default, deserialize_with = "deserialize_bool_flag")]
+	pub male: bool,
+}
+
+#[derive(Deserialize)]
 pub struct HitomiArtist {
 	pub artist: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub struct HitomiGroup {
 	pub group: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub struct HitomiParody {
 	pub parody: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub struct HitomiCharacter {
 	pub character: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub struct HitomiFile {
 	pub hash: String,
 	#[serde(default)]
@@ -57,26 +143,31 @@ impl HitomiFile {
 	}
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub struct HitomiLanguage {
+	#[serde(default, deserialize_with = "deserialize_string_or_int")]
 	pub galleryid: String,
+	#[serde(default)]
 	pub name: String,
 	#[serde(default)]
 	pub url: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub struct HitomiGallery {
+	#[serde(deserialize_with = "deserialize_string_or_int")]
 	pub id: String,
 	pub title: String,
-	#[serde(rename = "japanese_title")]
+	#[serde(rename = "japanese_title", default)]
 	pub japanese_title: Option<String>,
 	#[serde(rename = "galleryurl")]
 	pub gallery_url: String,
 	pub r#type: String,
 	#[serde(default)]
 	pub language: Option<String>,
+	#[serde(default)]
 	pub date: String,
+	#[serde(default)]
 	pub files: Vec<HitomiFile>,
 	#[serde(default)]
 	pub artists: Option<Vec<HitomiArtist>>,
@@ -126,7 +217,8 @@ impl From<HitomiGallery> for Manga {
 			.collect();
 
 		// authors = groups + artists (combined), matching nhentai pattern
-		let combined_authors: Vec<String> = [groups, artists.clone()].concat();
+		let mut combined_authors = groups;
+		combined_authors.extend(artists.iter().cloned());
 
 		// If tags contain any of these keywords, prefer Webtoon viewer
 		let keywords = [
@@ -168,9 +260,9 @@ impl From<HitomiGallery> for Manga {
 		let mut tags: Vec<String> = Vec::new();
 		if let Some(tag_list) = g.tags {
 			for t in tag_list {
-				if t.female == "1" {
+				if t.female {
 					tags.push(format!("{}♀", t.tag));
-				} else if t.male == "1" {
+				} else if t.male {
 					tags.push(format!("{}♂", t.tag));
 				} else {
 					tags.push(t.tag);

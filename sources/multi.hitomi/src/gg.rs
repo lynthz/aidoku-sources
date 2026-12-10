@@ -111,7 +111,7 @@ pub fn image_url(hash: &str, ext: &str, gg: &GgState) -> String {
 	)
 }
 
-pub fn parse_galleryinfo_js(body: String) -> Option<HitomiGallery> {
+pub fn parse_galleryinfo_js(body: &str) -> Option<HitomiGallery> {
 	let needle = "galleryinfo = ";
 	let start = body.find(needle)? + needle.len();
 	let json = body[start..].trim_end_matches([';', '\n', '\r']);
@@ -120,10 +120,14 @@ pub fn parse_galleryinfo_js(body: String) -> Option<HitomiGallery> {
 
 pub fn fetch_gallery(id: i64) -> Option<HitomiGallery> {
 	let url = format!("{LTN_URL}/galleries/{id}.js");
-	let body = Request::get(&url)
+	let resp = Request::get(&url)
 		.ok()?
 		.header("Referer", REFERER)
-		.string()
+		.send()
 		.ok()?;
-	parse_galleryinfo_js(body)
+	if !(200..300).contains(&resp.status_code()) {
+		return None;
+	}
+	let body = resp.get_string().ok()?;
+	parse_galleryinfo_js(&body)
 }
