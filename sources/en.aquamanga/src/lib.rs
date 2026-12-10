@@ -58,7 +58,7 @@ impl Impl for AquaManga {
 			details_tag_selector: ".aqua-series-genres a".into(),
 			details_status_selector: ".aqua-sp-status".into(),
 			details_type_selector: ".aqua-sp-tag".into(),
-			chapter_selector: "#aqua-ch-list a.aqua-ch-item".into(),
+			chapter_selector: "#aqua-ch-list a.aqua-ch-item, #aqua-ch-list-hidden a.aqua-ch-item".into(),
 			..Default::default()
 		}
 	}
