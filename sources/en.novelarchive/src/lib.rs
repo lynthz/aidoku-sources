@@ -13,10 +13,12 @@ use aidoku::{
 mod helpers;
 mod markdown;
 mod models;
+mod mtl;
 mod settings;
+mod watermark;
 
 use helpers::{SearchParams, browse, get, listed_genres, mirror_chapters, parse, request};
-use markdown::{html_to_markdown, paragraphs};
+use markdown::{html_to_markdown, paragraphs, with_watermark_hidden};
 use models::{ChapterResponse, MirrorChapterText, MirrorList, Novel, NovelDetails, NovelList};
 
 const BASE_URL: &str = "https://novelarchive.st";
@@ -53,6 +55,7 @@ impl Source for NovelArchive {
 				has_next_page: false,
 			});
 		}
+		let hide = settings::hide_mtl() && !query.as_deref().is_some_and(mtl::mentions_mtl);
 		let mut params = SearchParams {
 			query,
 			..SearchParams::from_settings()
@@ -91,7 +94,11 @@ impl Source for NovelArchive {
 				_ => {}
 			}
 		}
-		browse(params, page)
+		let mut result = browse(params, page)?;
+		if hide {
+			mtl::retain_manga(&mut result.entries);
+		}
+		Ok(result)
 	}
 
 	fn get_manga_update(
@@ -103,17 +110,43 @@ impl Source for NovelArchive {
 		let novel = get::<NovelDetails>(&format!("{API_URL}/{}", manga.key))?.novel;
 		if needs_chapters {
 			let mut chapters = novel.chapters();
-			let mirrors = mirror_chapters(&manga.key);
-			if !mirrors.is_empty() {
-				for chapter in &mut chapters {
-					chapter.scanlators = Some(vec!["Novel Archive".into()]);
+			let sources = settings::chapter_sources();
+			let preferred = novel.preferred_source();
+			let hide_mtl = settings::hide_mtl();
+			if hide_mtl {
+				mtl::retain_chapters(&mut chapters);
+			}
+			let mut mirrors = match (sources, preferred) {
+				(settings::ChapterSources::Default, _) => mirror_chapters(&manga.key, None),
+				(settings::ChapterSources::ArchiveOnly, _) => Vec::new(),
+				(_, Some(preferred)) => mirror_chapters(&manga.key, Some(preferred)),
+				(_, None) => Vec::new(),
+			};
+			if hide_mtl {
+				mtl::retain_chapters(&mut mirrors);
+			}
+			for chapter in &mut chapters {
+				chapter.scanlators = Some(vec!["Novel Archive".into()]);
+			}
+			match sources {
+				settings::ChapterSources::Default => {
+					if !mirrors.is_empty() {
+						chapters.extend(mirrors);
+						// Stable, so the site's own copy stays above a mirror's of the same number.
+						chapters.sort_by(|a, b| {
+							let number =
+								|chapter: &Chapter| chapter.chapter_number.unwrap_or_default();
+							number(b).total_cmp(&number(a))
+						});
+					}
 				}
-				chapters.extend(mirrors);
-				// Stable, so the site's own copy stays above a mirror's of the same number.
-				chapters.sort_by(|a, b| {
-					let number = |chapter: &Chapter| chapter.chapter_number.unwrap_or_default();
-					number(b).total_cmp(&number(a))
-				});
+				settings::ChapterSources::PreferredSource => {
+					chapters = helpers::merge_sources(mirrors, chapters);
+				}
+				settings::ChapterSources::Archive => {
+					chapters = helpers::merge_sources(chapters, mirrors);
+				}
+				settings::ChapterSources::ArchiveOnly => {}
 			}
 			manga.chapters = Some(chapters);
 		}
@@ -147,6 +180,7 @@ impl Source for NovelArchive {
 				.unwrap_or_default(),
 			),
 		};
+		let text = with_watermark_hidden(text);
 		if text.is_empty() {
 			bail!("This chapter has no text on Novel Archive yet");
 		}
@@ -200,6 +234,14 @@ impl Home for NovelArchive {
 		])
 		.into_iter()
 		.map(|response| Ok(parse::<NovelList>(response?)?.novels))
+		.map(|feed| {
+			feed.map(|mut novels| {
+				if settings::hide_mtl() {
+					novels.retain(|novel| !mtl::mentions_mtl(novel.title()));
+				}
+				novels
+			})
+		})
 		.collect();
 		if feeds.iter().all(Result::is_err)
 			&& let Err(error) = feeds.swap_remove(0)
@@ -263,13 +305,17 @@ impl ListingProvider for NovelArchive {
 			"recent" => None,
 			_ => bail!("Unknown listing"),
 		};
-		browse(
+		let mut result = browse(
 			SearchParams {
 				sort,
 				..SearchParams::from_settings()
 			},
 			page,
-		)
+		)?;
+		if settings::hide_mtl() {
+			mtl::retain_manga(&mut result.entries);
+		}
+		Ok(result)
 	}
 }
 
