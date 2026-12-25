@@ -88,30 +88,27 @@ pub fn parse_search_manga_list(
 		let trimmed = q.trim();
 		if !trimmed.is_empty() {
 			let encoded = encode_uri_component(trimmed);
-			return match (include_originals, include_canvas) {
-				(true, false) => parse_search_results(
-					&format!("{base_url}/search/originals?keyword={encoded}&page={page}"),
-					page,
-				),
-				(false, true) => parse_search_results(
-					&format!("{base_url}/search/canvas?keyword={encoded}&page={page}"),
-					page,
-				),
-				(true, true) => {
-					let mut orig = parse_search_results(
-						&format!("{base_url}/search/originals?keyword={encoded}&page={page}"),
-						page,
-					)?;
-					let canvas = parse_search_results(
-						&format!("{base_url}/search/canvas?keyword={encoded}&page={page}"),
-						page,
-					)?;
-					orig.entries.extend(canvas.entries);
-					orig.has_next_page |= canvas.has_next_page;
-					Ok(orig)
+			let search_url =
+				|tab: &str| format!("{base_url}/search/{tab}?keyword={encoded}&page={page}");
+			// the site's combined search page cuts canvas results short, so request each tab
+			let mut requests = Vec::new();
+			if include_originals {
+				requests.push(request(&search_url("originals"), false)?);
+			}
+			if include_canvas {
+				requests.push(request(&search_url("canvas"), false)?);
+			}
+			let mut result = MangaPageResult::default();
+			for (tab, response) in Request::send_all(requests).into_iter().enumerate() {
+				let found = parse_search_results(response?.get_html()?);
+				result.has_next_page |= found.has_next_page;
+				// alternate the tabs so canvas matches aren't buried below originals
+				for (i, manga) in found.entries.into_iter().enumerate() {
+					let index = (i * (tab + 1) + tab).min(result.entries.len());
+					result.entries.insert(index, manga);
 				}
-				(false, false) => Ok(MangaPageResult::default()),
-			};
+			}
+			return Ok(result);
 		}
 	}
 
@@ -201,25 +198,20 @@ fn extract_manga_cards(
 }
 
 /// Parses manga cards from paginated `/search/originals` or `/search/canvas` results.
-fn parse_search_results(url: &str, page: i32) -> Result<MangaPageResult> {
-	let html = request(url, false)?.html()?;
+fn parse_search_results(html: Document) -> MangaPageResult {
 	let entries = extract_manga_cards(
 		&html,
 		"#content > div.webtoon_list_wrap ul > li > a",
 		".title",
 		false,
 	);
-	let next_page = format!(".list_pagination a[href*=\"page={}\"]", page + 1);
-	let has_next_page = !entries.is_empty()
-		&& (html.select_first(&next_page).is_some()
-			|| html
-				.select_first(".list_pagination button.next:not([disabled])")
-				.is_some());
-
-	Ok(MangaPageResult {
+	let has_next_page = html
+		.select_first(".pagination[aria-current=true] + a, .next[data-url-to]")
+		.is_some();
+	MangaPageResult {
 		entries,
 		has_next_page,
-	})
+	}
 }
 
 /// Handles all listings registered in source.json and DynamicListings.

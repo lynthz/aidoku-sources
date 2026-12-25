@@ -1,229 +1,199 @@
-use crate::{
-	helpers::{allows, slugify_author},
-	models::{ChaptersResponse, LatestResponse, Series, SeriesList},
-	settings,
-};
+use crate::{models::CardList, settings};
 use aidoku::{
-	Manga, MangaPageResult, Result,
+	MangaPageResult, Result,
 	alloc::{String, Vec, format, string::ToString},
-	helpers::uri::{QueryParameters, encode_uri_component},
+	helpers::uri::QueryParameters,
 	imports::net::{Request, Response},
 	prelude::*,
 };
 use serde::de::DeserializeOwned;
 
 pub const BASE_URL: &str = "https://toonkotsu.com";
-pub const IMG_URL: &str = "https://img.toonkotsu.com";
-pub const PAGE_SIZE: i32 = 36;
-
-/// Browse sorts in `filters.json` order.
-pub const SORTS: &[&str] = &[
-	"relevance",
-	"follows",
-	"updated",
-	"added",
-	"rating",
-	"year",
-	"title",
-];
+pub const CDN_URL: &str = "https://img.toonkotsu.com";
 
 #[derive(Default)]
 pub struct BrowseParams {
 	pub page: i32,
-	pub query: String,
-	pub sort: String,
-	pub reverse: bool,
-	pub included_genres: Vec<String>,
-	pub excluded_genres: Vec<String>,
-	pub genre_mode: String,
-	pub demographics: Vec<String>,
+	pub query: Option<String>,
+	pub tags: Vec<String>,
+	pub without: Vec<String>,
+	pub any_tag: bool,
+	pub detailed_tags: Vec<String>,
+	pub detailed_without: Vec<String>,
+	pub weight: Option<String>,
+	pub spoilers: bool,
 	pub statuses: Vec<String>,
-	pub origins: Option<Vec<String>>,
-	pub author: String,
-	pub year_min: String,
-	pub year_max: String,
-	pub chapters_min: String,
-	pub chapters_max: String,
-	pub score: String,
-	pub added_days: String,
+	pub demographics: Vec<String>,
+	pub origins: Vec<String>,
 	pub ratings: Vec<String>,
-	pub has_chapters: bool,
+	pub year: Option<String>,
+	pub years: (Option<i32>, Option<i32>),
+	pub chapters: (Option<i32>, Option<i32>),
+	pub score: Option<String>,
+	pub updated: Option<String>,
+	pub added: Option<String>,
+	pub letter: Option<String>,
+	pub author: Option<String>,
+	pub publisher: Option<String>,
+	pub sort: Option<String>,
+	pub ascending: bool,
 }
 
 impl BrowseParams {
-	pub fn new(sort: &str, page: i32) -> Self {
+	pub fn new(page: i32) -> Self {
 		Self {
-			page: page.saturating_sub(1),
-			sort: sort.into(),
-			excluded_genres: settings::hidden_tags(),
+			page,
+			without: settings::blocked_tags(),
+			detailed_without: settings::blocked_detailed_tags(),
 			origins: settings::origins(),
 			ratings: settings::content_ratings(),
 			..Default::default()
 		}
 	}
 
-	/// Returns true when the configured filters ask for an empty set (e.g. no ratings or no
-	/// formats selected), since the site ignores empty/unknown parameter values.
-	pub fn is_empty_selection(&self) -> bool {
-		self.ratings.is_empty()
-			|| self
-				.origins
-				.as_ref()
-				.is_some_and(|origins| origins.is_empty())
+	pub fn sorted(page: i32, sort: &str) -> Self {
+		Self {
+			sort: Some(sort.into()),
+			..Self::new(page)
+		}
 	}
 
-	fn query(&self) -> QueryParameters {
+	pub fn matches_nothing(&self) -> bool {
+		self.origins.is_empty()
+			|| self.ratings.is_empty()
+			|| self.creator().is_some_and(|slug| slug.is_empty())
+	}
+
+	/// The site finds creators by slug, keeping only letters and digits within each word:
+	/// "Man☆Gatarou" is `mangatarou`.
+	fn creator(&self) -> Option<String> {
+		self.author.as_ref().map(|name| {
+			name.split(|c: char| c.is_whitespace() || c == '-')
+				.map(|word| {
+					word.chars()
+						.filter(char::is_ascii_alphanumeric)
+						.collect::<String>()
+						.to_ascii_lowercase()
+				})
+				.filter(|word| !word.is_empty())
+				.collect::<Vec<_>>()
+				.join("-")
+		})
+	}
+
+	pub fn url(&self) -> String {
 		let mut query = QueryParameters::new();
-		let mut set = |name: &str, value: &str| {
-			if !value.is_empty() {
-				query.push(name, Some(value));
+		// Only typed text and tag names need encoding; the rest are ids, numbers and slugs.
+		let mut push = |name: &str, value: &str| match value {
+			"" => {}
+			_ if ["q", "tags", "without", "publisher"].contains(&name) => {
+				query.push(name, Some(value))
 			}
+			_ => query.push_encoded(name, Some(value)),
 		};
-		set("limit", &PAGE_SIZE.to_string());
-		set("page", &self.page.to_string());
-		set("sort", &self.sort);
-		if self.reverse {
-			set("dir", "asc");
-		}
-		set("q", &self.query);
-		set("tags", &self.included_genres.join(","));
-		set("without", &self.excluded_genres.join(","));
-		if self.genre_mode == "any" {
-			set("mode", "any");
-		}
-		set("demographic", &self.demographics.join(","));
-		set("status", &self.statuses.join(","));
-		if let Some(origins) = &self.origins {
-			set("origin", &origins.join(","));
-		}
-		let author_slug = slugify_author(&self.author);
-		set("by", &author_slug);
-		set("from", &self.year_min);
-		set("to", &self.year_max);
-		let min_ch = if self.chapters_min.is_empty() && self.has_chapters {
-			"1"
-		} else {
-			&self.chapters_min
+		push("q", self.query.as_deref().unwrap_or_default());
+		let unless_asked = |without: &[String], asked: &[String]| {
+			without
+				.iter()
+				.filter(|tag| !asked.iter().any(|asked| asked.eq_ignore_ascii_case(tag)))
+				.map(String::as_str)
+				.collect::<Vec<_>>()
+				.join(",")
 		};
-		if !min_ch.is_empty() || !self.chapters_max.is_empty() {
-			set("ch", &format!("{min_ch}-{}", self.chapters_max));
+		push("tags", &self.tags.join(","));
+		push("without", &unless_asked(&self.without, &self.tags));
+		if self.any_tag {
+			push("mode", "any");
 		}
-		set("score", &self.score);
-		set("added", &self.added_days);
-		set("rating", &self.ratings.join(","));
-		query
+		push("btags", &self.detailed_tags.join(","));
+		push(
+			"bwithout",
+			&unless_asked(&self.detailed_without, &self.detailed_tags),
+		);
+		// Weight and spoilers only narrow the detailed tags a search asks for.
+		if !self.detailed_tags.is_empty() {
+			push("bweight", self.weight.as_deref().unwrap_or_default());
+			if self.spoilers {
+				push("bspoil", "1");
+			}
+		}
+		push("status", &self.statuses.join(","));
+		push("demographic", &self.demographics.join(","));
+		if self.origins.len() < 4 {
+			push("origin", &self.origins.join(","));
+		}
+		push("rating", &self.ratings.join(","));
+		push("year", self.year.as_deref().unwrap_or_default());
+		push("score", self.score.as_deref().unwrap_or_default());
+		if self.chapters != (None, None) {
+			let bound =
+				|value: Option<i32>| value.map(|value| value.to_string()).unwrap_or_default();
+			push(
+				"ch",
+				&format!("{}-{}", bound(self.chapters.0), bound(self.chapters.1)),
+			);
+		}
+		push("updated", self.updated.as_deref().unwrap_or_default());
+		push("added", self.added.as_deref().unwrap_or_default());
+		if let Some(from) = self.years.0 {
+			push("from", &from.to_string());
+		}
+		if let Some(to) = self.years.1 {
+			push("to", &to.to_string());
+		}
+		push("letter", self.letter.as_deref().unwrap_or_default());
+		push("by", &self.creator().unwrap_or_default());
+		push("publisher", self.publisher.as_deref().unwrap_or_default());
+		push("sort", self.sort.as_deref().unwrap_or_default());
+		if self.ascending {
+			push("dir", "asc");
+		}
+		if self.page > 1 {
+			push("page", &(self.page - 1).to_string());
+		}
+		format!("{BASE_URL}/api/browse?{query}")
 	}
-}
 
-fn site_headers(request: Request) -> Request {
-	request
-		.header("Accept", "application/json")
-		.header("Origin", BASE_URL)
-		.header("Referer", &format!("{BASE_URL}/"))
+	pub fn search(&self) -> Result<MangaPageResult> {
+		if self.matches_nothing() {
+			return Ok(MangaPageResult::default());
+		}
+		self.page_of(json_request(self.url())?.send()?)
+	}
+
+	pub fn page_of(&self, response: Response) -> Result<MangaPageResult> {
+		let list: CardList = parse(response)?;
+		let blocked = settings::blocked_publishers();
+		Ok(MangaPageResult {
+			has_next_page: list.pages.is_some_and(|pages| self.page < pages),
+			entries: list
+				.items
+				.into_iter()
+				.filter(|card| {
+					card.publisher.as_ref().is_none_or(|publisher| {
+						self.publisher.as_ref() == Some(publisher) || !blocked.contains(publisher)
+					})
+				})
+				.map(Into::into)
+				.collect(),
+		})
+	}
 }
 
 pub fn json_request(url: String) -> Result<Request> {
-	Ok(site_headers(Request::get(url)?))
-}
-
-pub fn rsc_request(path: &str) -> Result<Request> {
-	Ok(Request::get(format!("{BASE_URL}{path}"))?
-		.header("RSC", "1")
+	Ok(Request::get(url)?
+		.header("Accept", "application/json")
 		.header("Referer", &format!("{BASE_URL}/")))
 }
 
-pub fn browse_request(params: &BrowseParams) -> Result<Request> {
-	json_request(format!("{BASE_URL}/api/browse?{}", params.query()))
-}
-
-pub fn popular_request(period: &str) -> Result<Request> {
-	json_request(format!("{BASE_URL}/api/home/popular?period={period}"))
-}
-
-pub fn most_viewed_request(days: i32) -> Result<Request> {
-	json_request(format!("{BASE_URL}/api/most-viewed?days={days}"))
-}
-
-pub fn latest_request(page: i32) -> Result<Request> {
-	let page = page.saturating_sub(1);
-	json_request(format!("{BASE_URL}/api/latest?page={page}"))
-}
-
-pub fn chapters_request(key: &str) -> Result<Request> {
-	json_request(format!(
-		"{BASE_URL}/api/chapters/{}",
-		encode_uri_component(key)
-	))
-}
-
-pub fn titles_request(key: &str) -> Result<Request> {
-	json_request(format!(
-		"{BASE_URL}/api/titles?ids={}",
-		encode_uri_component(key)
-	))
+pub fn ok(response: Response) -> Result<Response> {
+	let status = response.status_code();
+	if !(200..300).contains(&status) {
+		bail!("Toonkotsu returned status {status}");
+	}
+	Ok(response)
 }
 
 pub fn parse<T: DeserializeOwned>(response: Response) -> Result<T> {
-	let status = response.status_code();
-	if !(200..300).contains(&status) {
-		bail!("Toonkotsu returned status {status}");
-	}
-	response.get_json_owned::<T>()
-}
-
-pub fn parse_text(response: Response) -> Result<String> {
-	let status = response.status_code();
-	if !(200..300).contains(&status) {
-		bail!("Toonkotsu returned status {status}");
-	}
-	response.get_string()
-}
-
-/// Converts a `/api/browse`, `/api/home/popular`, or `/api/most-viewed` response into a page.
-/// When `server_filtered` is true, `/api/browse` already applied `rating`, `origin`, and `without`.
-pub fn series_page(
-	response: Response,
-	ratings: &[String],
-	origins: Option<&[String]>,
-	hidden_tags: &[String],
-	server_filtered: bool,
-	into_manga: fn(Series) -> Option<Manga>,
-) -> Result<MangaPageResult> {
-	let list: SeriesList = parse(response)?;
-	let has_next_page = list.pages.is_some_and(|pages| list.page + 1 < pages);
-	let entries = list
-		.items
-		.unwrap_or_default()
-		.into_iter()
-		.filter(|series| server_filtered || allows(series, ratings, origins, hidden_tags))
-		.filter_map(into_manga)
-		.collect();
-	Ok(MangaPageResult {
-		entries,
-		has_next_page,
-	})
-}
-
-pub fn latest_page(
-	response: Response,
-	ratings: &[String],
-	origins: Option<&[String]>,
-	hidden_tags: &[String],
-) -> Result<MangaPageResult> {
-	let data: LatestResponse = parse(response)?;
-	let updates = data.updates.or(data.items).unwrap_or_default();
-	let has_next_page = !updates.is_empty();
-	let entries = updates
-		.into_iter()
-		.filter(|item| allows(&item.manga, ratings, origins, hidden_tags))
-		.filter_map(|item| item.manga.into_manga())
-		.collect();
-	Ok(MangaPageResult {
-		entries,
-		has_next_page,
-	})
-}
-
-pub fn parse_chapters(response: Response) -> Result<ChaptersResponse> {
-	parse(response)
+	ok(response)?.get_json_owned::<T>()
 }
